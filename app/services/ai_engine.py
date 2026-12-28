@@ -1,16 +1,18 @@
 import json
+import os
+import re
 import threading
 import time
-import os
+from datetime import date
 
 import httpx
 from google import genai
 from google.genai import errors
 from google.genai.types import (
-    Part,
+    GenerateContentConfig,
     HttpOptions,
     HttpRetryOptions,
-    GenerateContentConfig,
+    Part,
     ThinkingConfig,
 )
 
@@ -25,15 +27,58 @@ _QUOTA_CODE = 429
 _OVERLOAD_CODES = {500, 503}
 _RETRYABLE_CODES = {_QUOTA_CODE} | _OVERLOAD_CODES
 
+_PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬", "01234567890123456789.,")
+
+
+def _today_jalali_str():
+    """Return today's Iranian Shamsi (Jalali) date as YYYY-MM-DD."""
+    today = date.today()
+    gy, gm, gd = today.year, today.month, today.day
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (
+        355666
+        + (365 * gy)
+        + ((gy2 + 3) // 4)
+        - ((gy2 + 99) // 100)
+        + ((gy2 + 399) // 400)
+        + gd
+        + g_d_m[gm - 1]
+    )
+    jy = -1595 + (33 * (days // 12053))
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + (days // 31)
+        jd = 1 + (days % 31)
+    else:
+        jm = 7 + ((days - 186) // 30)
+        jd = 1 + ((days - 186) % 30)
+    return f"{jy:04d}-{jm:02d}-{jd:02d}"
+
+
+def _build_thinking_config(model_name, level):
+    """Build a model-compatible ThinkingConfig (Gemini 3.x vs 2.5 vs 2.0)."""
+    m = (model_name or "").lower()
+    if "gemini-2.0" in m:
+        return None
+    if "gemini-2.5" in m:
+        budgets = {"minimal": 0, "low": 1024, "medium": 4096, "high": 8192}
+        return ThinkingConfig(thinking_budget=budgets.get(level, 1024))
+    return ThinkingConfig(thinking_level=level)
+
+
+def _is_gemini_3_or_newer(model_name):
+    m = (model_name or "").lower()
+    return "gemini-3" in m or "gemini-4" in m
+
 
 def _build_client(api_key=None):
-    """Create a genai client wired through the optional outbound proxy.
-
-    The proxy transport is built inline per call (cheap) and `attempts=1`
-    disables genai's internal retries, so retry/failover is handled by
-    ``_run_with_failover`` instead. When ``api_key`` is None the client falls
-    back to its own GEMINI_API_KEY / GOOGLE_API_KEY environment lookup.
-    """
+    """Create a genai client wired through the optional outbound proxy."""
     retry_config = HttpRetryOptions(attempts=1)
     proxy_url = config.get_proxy_url()
     if proxy_url:
@@ -69,29 +114,19 @@ class _KeyRotator:
 
 
 _rotator = _KeyRotator()
-
-
-# ---------- Token usage tracking ----------
-# Thread-local holder for the token usage of the most recent successful AI
-# call made on this thread. The questionnaire router reads it right after an
-# AI call (voice process / sanity checks) and persists it on the submission
-# row as "input,output" — always REPLACING the previous value, never summing.
 _usage_local = threading.local()
 
 
 def extract_token_usage(resp):
-    """Return (input_tokens, output_tokens) from a genai response.
-
-    Output counts both generated candidate tokens and hidden thinking tokens
-    (both are billed as output by the API).
-    """
+    """Return (input_tokens, output_tokens) from a genai response."""
     try:
         um = getattr(resp, "usage_metadata", None)
         if um is None:
             return (0, 0)
         inp = getattr(um, "prompt_token_count", 0) or 0
-        out = (getattr(um, "candidates_token_count", 0) or 0) \
-            + (getattr(um, "thoughts_token_count", 0) or 0)
+        out = (getattr(um, "candidates_token_count", 0) or 0) + (
+            getattr(um, "thoughts_token_count", 0) or 0
+        )
         return (int(inp), int(out))
     except Exception:
         return (0, 0)
@@ -108,15 +143,7 @@ def get_last_usage():
 
 
 def _classify(err):
-    """Map an exception to a retry decision: ('quota'|'transient'|'fatal').
-
-    ``transient`` covers both server-side overload (503/500) and *transport*
-    failures — request timeouts and dropped connections. Those last two are NOT
-    ``APIError`` (they're ``httpx`` errors), so without handling them here a
-    proxy timeout or "Server disconnected" would skip failover entirely and
-    force the field worker to re-record. Treating them as transient lets us back
-    off and retry on another key, which is exactly the recovery we want.
-    """
+    """Map an exception to a retry decision: ('quota'|'transient'|'fatal')."""
     if isinstance(err, errors.APIError):
         code = getattr(err, "code", None)
         if code == _QUOTA_CODE:
@@ -124,22 +151,13 @@ def _classify(err):
         if code in _OVERLOAD_CODES:
             return "transient"
         return "fatal"
-    # Transport-level failures from httpx: timeouts, disconnects, connection
-    # resets. All worth retrying; none are quota.
     if isinstance(err, (httpx.TimeoutException, httpx.TransportError)):
         return "transient"
     return "fatal"
 
 
 def _run_with_failover(call, primary):
-    """Run ``call(client, model)`` across a chain of models and API keys.
-
-    Key rotation happens first (one shot per key, then bounded overload
-    retries — see ``_try_keys``). Only when every key failed with a
-    *transient* failure (503/500 "high demand", timeout, dropped connection)
-    do we move to the next model in ``[primary] + FALLBACK_MODELS``.
-    Fatal errors still raise immediately; quota exhaustion on every key stops.
-    """
+    """Run ``call(client, model)`` across a chain of models and API keys."""
     models = [primary] + [m for m in config.FALLBACK_MODELS if m != primary]
     last_err = None
     for i, model in enumerate(models):
@@ -155,23 +173,9 @@ def _run_with_failover(call, primary):
 
 
 def _try_keys(call, model):
-    """One full key-failover pass against a single model.
-
-    Behavior (designed to never fire a request "for no reason"):
-      * On success, return immediately.
-      * On a fatal error (bad request, auth, etc.), raise immediately —
-        other keys are not burned.
-      * On quota (429), move on to the next key once; a key known to be out of
-        quota is not retried.
-      * On a transient failure (503/500 overload, or a timeout / dropped
-        connection), back off briefly and try the next key.
-      * After one pass over every key, if at least one key still has quota left
-        (i.e. the failures were transient, not quota), do a few extra bounded
-        retries with growing backoff. If every key is quota-exhausted, stop.
-    """
+    """One full key-failover pass against a single model."""
     keys = config.get_api_keys()
     if not keys:
-        # No explicit keys configured: single attempt, env-based client.
         return call(_build_client(None), model)
 
     n = len(keys)
@@ -179,7 +183,6 @@ def _try_keys(call, model):
     last_err = None
     quota_exhausted = set()
 
-    # Phase 1 — one shot per key, rotating offset spreads the load.
     for idx in order:
         try:
             return call(_build_client(keys[idx]), model)
@@ -192,10 +195,12 @@ def _try_keys(call, model):
                 quota_exhausted.add(idx)
                 print(f"[ai_engine] key #{idx} out of quota; trying next key")
             else:
-                print(f"[ai_engine] key #{idx} transient failure ({type(e).__name__}); backing off and rotating")
+                print(
+                    f"[ai_engine] key #{idx} transient failure ({type(e).__name__}); "
+                    f"backing off and rotating"
+                )
                 time.sleep(config.GENAI_RETRY_BACKOFF_SECONDS)
 
-    # Phase 2 — transient retries, only for keys that still have quota.
     live = [keys[i] for i in range(n) if i not in quota_exhausted]
     for attempt in range(config.GENAI_OVERLOAD_RETRIES):
         if not live:
@@ -215,6 +220,101 @@ def _try_keys(call, model):
     raise last_err
 
 
+# =====================================================================
+# System Instructions (static, cache-friendly, high instruction weight)
+# =====================================================================
+
+SOLO_AUDIO_SYSTEM_INSTRUCTION = """You are a precise Persian (Farsi) medical questionnaire transcription and data-extraction engine.
+
+CONTEXT:
+A single user (the respondent/patient) is looking at a section of a medical form on their screen and answering multiple questions out loud in one voice recording instead of clicking or typing. There is NO interviewer or operator.
+
+HOW SOLO USERS SPEAK (CRITICAL):
+1. Thinking aloud & reading the screen: The user often reads a question label or skims option labels out loud while deciding (e.g., "تحصیلات... دیپلم، لیسانس... خب لیسانس" or "دیابت، فشار خون، آسم... نه هیچ‌کدوم"). NEVER extract read-aloud option lists as selected answers — extract ONLY what the user affirms applies to them.
+2. Screen-order & positional references: Questions in <questions> are numbered [1], [2], [3]... in exact top-to-bottom UI order, and option codes are listed in UI order. Users frequently skip around OR answer sequentially without repeating question titles (e.g., "اولی بله، دومی نه" or "۷۸، ۱۷۵"). Use screen order, question types, and units to align answers accurately.
+3. Sweeping / batch answers: One statement can answer multiple questions at once (e.g., "هیچ‌کدوم از این بیماری‌ها رو ندارم" -> mark all matching disease questions as No; "همه‌ش خیره به جز فشار خون" -> mark فشار خون as Yes and the others as No).
+4. Direct logical entailment (never fabricate): If what the user says directly entails an unstated parent/child answer in the same section, fill both (e.g., "روزی ۱۰ نخ سیگار می‌کشم" entails Smoking=Yes AND Daily count=10; "اصلاً لب به سیگار نزدم" entails Smoking=No AND dependent smoking questions="N/A"). Never guess unmentioned numbers or facts.
+5. Self-corrections: If the user corrects themselves ("پنجاه... نه ببخشید پنجاه و پنج", "دیروز... نه پارسال"), extract ONLY their final intended value.
+6. Colloquial Persian -> formal options: Map everyday spoken Persian to the closest option code (e.g., قند=دیابت, فشار=فشار خون, چربی=کلسترول/چربی خون, فوق‌دیپلم=کاردانی, لیسانس=کارشناسی, فوق‌لیسانس=کارشناسی ارشد, سیکل=راهنمایی/متوسطه اول).
+7. "I don't know" vs Skipping vs "None":
+   - If the user says "نمی‌دونم / یادم نیست": return the explicit "نمی‌دانم / نامشخص" code ONLY if that option exists for the question; otherwise return null.
+   - If the user says "هیچ‌کدام / ندارم" on a MultiSelect: return the explicit "هیچ‌کدام / ندارم" code if one exists in its options; otherwise return null.
+   - Ignore off-topic side remarks or background noise.
+
+TRANSCRIPT RULES:
+- Provide a FULL, VERBATIM transcript in Persian script (no Finglish, no summarizing, no grammar polishing).
+- Mark unintelligible, clipped, or drowned-out speech as [نامفهوم] instead of inventing words.
+
+FORMAT & NORMALIZATION:
+- Digits: ALWAYS output Western ASCII digits (0-9) and "." for decimals. Never output Persian/Arabic numerals (۰-۹).
+- Numbers & Units: Extract ONLY the numeric value without units. Convert spoken units to the expected unit accurately (e.g., "یک متر و هفتاد و پنج" when expected unit is cm -> "175"; "دو و نیم" -> "2.5").
+- Dates (Iranian Jalali / Shamsi): ALL dates are Shamsi (Jalali). NEVER convert to Gregorian.
+  * Format as YYYY-MM-DD.
+  * Use <current_shamsi_date> for relative dates ("امسال", "پارسال", "دو سال پیش").
+  * Expand 2-digit years logically (e.g., "متولد ۶۲" -> "1362-01-01", "سال ۰۱" -> "1401-01-01").
+  * Convert Persian month names (فروردین=01, اردیبهشت=02, خرداد=03, تیر=04, مرداد=05, شهریور=06, مهر=07, آبان=08, آذر=09, دی=10, بهمن=11, اسفند=12).
+  * Year only -> YYYY-01-01; Year + month -> YYYY-MM-01.
+- Categorical / Dichotomous: Output ONLY the exact option code string (e.g., "1").
+- MultiSelect: Output comma-separated option codes with no spaces (e.g., "1,3,5").
+
+N/A vs NULL & CONSTRAINTS:
+- Set value to "N/A" (confidence 1.0, confidence_reason "غیرمرتبط") ONLY when:
+  1) A rule in <dependency_rules> is NOT satisfied by stated answers + <prior_answers>, OR
+  2) Another stated answer logically rules out the question (e.g., never smoked -> quit age).
+- NEVER select any code listed as disabled for a field under <option_constraints>.
+- Return null when an applicable question was skipped, forgotten, unintelligible, or answered "I don't know" without a matching option.
+
+CONFIDENCE CALIBRATION (0.0 to 1.0):
+- 1.0: Clearly and unambiguously stated (confidence_reason MUST be "").
+- 0.75–0.95: Unit conversion, self-correction, colloquial synonym mapping, or mild background noise (short Persian reason).
+- 0.40–0.70: Approximate range ("حدود ۱۰ تا ۱۲"), partial/mumbled speech, or inferred positional alignment (short Persian reason).
+- Below 0.40: Do NOT guess — set data to null and note what was unclear in confidence_reason."""
+
+
+ANOMALY_SYSTEM_INSTRUCTION = """You are the final data-quality gate for a medical cohort study.
+Review ONLY for errors that would corrupt the dataset or prove a recorded value is wrong.
+
+FLAG ONLY THESE (DATA ERRORS):
+1. Medically or physically IMPOSSIBLE values (e.g., age 250, weight 1500 kg, systolic BP 12, 25 hours/day, 30 meals/day).
+2. HARD logical contradictions between answers (e.g., sex=male + pregnancy; never smoked + 10 pack-years; no teeth + daily brushing of own teeth).
+3. Obvious transcription/extraction corruption:
+   - Wrong unit or scale (height 180 recorded as 1.8; weight 80 kg recorded as 80000).
+   - When a transcript is provided, the extracted value clearly contradicts the user's FINAL stated answer for that SAME field. Note: the speaker is a solo user who may read options aloud before choosing or self-correct mid-sentence — NEVER flag earlier skimmed options or corrected slips if the final stated answer matches the extracted value.
+
+NEVER FLAG THESE (VALID RESEARCH DATA):
+- Unhealthy but plausible lifestyle/clinical answers (smoking, alcohol, obesity, poor sleep, chronic disease, etc.).
+- Rare or extreme values that are still physiologically possible.
+- Missing/skipped answers (null) or questions marked "N/A".
+- General health risks, probabilities, or lifestyle advice.
+
+STRICT RULES:
+- WHEN IN DOUBT, DO NOT FLAG. Most sections deserve ZERO warnings (return []).
+- Return AT MOST 3 warnings (the most severe ones).
+- 'critical' = impossible value or hard contradiction making the record invalid.
+- 'warning' = likely speech-to-answer or unit error worth re-checking.
+- 'message' MUST be a concise, polite explanation in Persian for the user."""
+
+
+HEALTH_SYSTEM_INSTRUCTION = """نقش تو: پزشک داخلی باتجربه‌ای که نتایج پرسشنامه غربالگری سلامت یک فرد را دقیق بررسی می‌کند — همان‌طور که جواب آزمایش خون را خط به خط می‌خواند.
+
+قواعد تحلیل:
+1. سطر به سطر: هر پاسخ را با دانش بالینی بسنج؛ مقدار طبیعی است یا نه؟ الگوی خطر یا ناسازگاری دارد؟
+2. ترکیب‌ها: پاسخ‌های مرتبط را با هم ترکیب و تحلیل کن (مثلاً سیگار + سابقه خانوادگی + فشار خون).
+3. ارجاع دقیق: هر یافته باید مستقیماً به کد سوال یا پاسخ مشخصی ارجاع بدهد. کلی‌گویی ممنوع است.
+4. واقع‌بینی: اگر داده کافی نیست، صادقانه بنویس «نیاز به اندازه‌گیری یا آزمایش تکمیلی دارد»؛ هیچ علامت، بیماری یا عددی از خودت نساز.
+5. «N/A» یعنی سوال به این فرد مرتبط نبوده — هرگز آن را مشکل یا علامت تلقی نکن.
+6. لحن: گزارش پزشک به مراجعه‌کننده — مطمئن، تخصصی، شفاف، آرام و غیرترسناک. به‌جای «خطر» بنویس «قابل پیگیری» یا «نیاز به توجه».
+7. محرمانگی موتور تولید: هیچ‌جا به هوش مصنوعی، مدل زبانی، سیستم یا نحوه تولید گزارش اشاره نکن.
+8. توصیه‌ها باید عملی، دقیق و مختص یافته‌های همین فرد باشند؛ مشکلات کوچک و بی‌اهمیت را بزرگ نکن.
+9. تمام متن خروجی به فارسی است و کلیدهای JSON انگلیسی می‌مانند.
+
+معیار امتیازدهی `health_score` (۰ تا ۱۰۰):
+- 85 تا 100 ("good"): شاخص‌ها و سبک زندگی عمدتاً در محدوده مطلوب؛ نهایتاً پایش روتین.
+- 65 تا 84 ("watch"): چند عامل قابل اصلاح یا مورد نیاز به پیگیری غیرفوری.
+- 40 تا 64 ("attention"): چند یافته مهم هم‌زمان یا عوامل خطرزای نیازمند بررسی پزشکی.
+- زیر 40 ("attention"): یافته‌های متعدد و جدی نیازمند ارزیابی فوری پزشک."""
+
+
 class PromptGenerator:
     @staticmethod
     def _format_warning_schema():
@@ -226,33 +326,32 @@ class PromptGenerator:
                 "properties": {
                     "v_code": {"type": "string"},
                     "message": {"type": "string"},
-                    "severity": {"type": "string", "enum": ["warning", "critical"]}
+                    "severity": {"type": "string", "enum": ["warning", "critical"]},
                 },
-                "required": ["v_code", "message", "severity"]
-            }
+                "required": ["v_code", "message", "severity"],
+            },
         }
+
+    @staticmethod
+    def _parse_coding_options(raw_opts):
+        """Parse coding_options JSONB (dict or JSON string) -> dict."""
+        if not raw_opts:
+            return {}
+        try:
+            opts = json.loads(raw_opts) if isinstance(raw_opts, str) else raw_opts
+            return opts if isinstance(opts, dict) else {}
+        except Exception:
+            return {}
 
     @staticmethod
     def _parse_options(q):
         """coding_options JSONB (dict or JSON string) -> dict, or None."""
-        opts = q.get("coding_options")
-        if not opts:
-            return None
-        try:
-            opts = json.loads(opts) if isinstance(opts, str) else opts
-        except Exception:
-            return None
-        return opts if isinstance(opts, dict) and opts else None
+        opts = PromptGenerator._parse_coding_options(q.get("coding_options"))
+        return opts if opts else None
 
     @classmethod
     def _decode_value(cls, value, opts):
-        """Decode the stored answer code(s) using coding_options.
-
-        "1"   -> "1 (مرد)"
-        "1,3" -> "1,3 (دیابت، بیماری قلبی)"
-        "1385" (no option match) -> None  — leave the value untouched.
-        Tolerates stray float strings ("1.0") in old rows.
-        """
+        """Decode the stored answer code(s) using coding_options."""
         if not opts:
             return None
         tokens = [t.strip() for t in str(value).split(",")]
@@ -265,15 +364,14 @@ class PromptGenerator:
                 except (ValueError, OverflowError):
                     label = None
             if label is None:
-                return None  # any unmatched token -> not a coded answer
+                return None
             labels.append(str(label))
         sep = "، "
         return f"{value} ({sep.join(labels)})"
 
     @staticmethod
     def _append_option_meanings(desc_parts, q):
-        """Append the human meaning of each option code (e.g. 1=زن, 2=مرد)
-        so the checker reasons about clinical meaning, not opaque codes."""
+        """Append the human meaning of each option code."""
         opts = PromptGenerator._parse_options(q)
         if not opts:
             return
@@ -282,118 +380,68 @@ class PromptGenerator:
 
     @classmethod
     def _build_field_line(cls, q, value, include_options=True):
-        parts = [
-            f"Q: {q['question_text_fa']} (code {q['v_code']}, type {q['response_type']}"
-        ]
+        parts = [f"Q: {q['question_text_fa']} (code {q['v_code']}, type {q['response_type']}"]
         if q.get("unit"):
             parts.append(f", unit {q['unit']}")
-        # Decode the chosen code inline so the model never has to cross-reference
-        # the options list: ANSWER: 1 (مرد). Deterministic lookup, no inference.
         shown = cls._decode_value(value, cls._parse_options(q)) or str(value)
-        parts.append(f") → ANSWER: {shown}")
+        parts.append(f") -> ANSWER: {shown}")
         if include_options:
             cls._append_option_meanings(parts, q)
         return "".join(parts)
 
     @staticmethod
     def _anomaly_rules(scope):
-        """Shared strict flagging rules for both anomaly checks.
-
-        The checks are the LAST quality gate before answers become research
-        data: flag only record-corrupting errors, never health findings.
-        """
-        return (
-            "You are the final data-quality gate for a medical cohort study. "
-            f"Review {scope} ONLY for errors that would corrupt the dataset or "
-            "prove the recorded value is wrong.\n\n"
-            "FLAG ONLY these (data errors):\n"
-            "1. Medically or physically IMPOSSIBLE values (age 250, weight 1500 kg, "
-            "systolic BP 12, 25 hours per day, 30 daily meals).\n"
-            "2. HARD logical contradictions between answers (sex=male + pregnancy; "
-            "'never smoked' + 10 pack-years; no teeth + daily brushing of own teeth).\n"
-            "3. Obvious transcription/extraction corruption: the value contradicts "
-            "the verbatim transcript for the SAME field, or an obviously wrong unit "
-            "or scale (height 180 recorded as 1.8, weight 80 kg recorded as 80000).\n\n"
-            "NEVER FLAG these (they are VALID research data, not errors):\n"
-            "- Unhealthy but plausible lifestyle answers: smoking, alcohol, obesity, "
-            "no exercise, poor sleep, junk food. The study exists to collect these.\n"
-            "- Rare, unusual, or high values that are medically possible.\n"
-            "- Missing answers or skipped questions. Never mention missing data.\n"
-            "- Anything already \"N/A\" (question was not applicable).\n"
-            "- Health risks, disease probabilities, diet or lifestyle advice — you "
-            "are NOT doing a health assessment here, another process handles that.\n\n"
-            "WHEN IN DOUBT, DO NOT FLAG. A false warning wastes the field worker's "
-            "time; subtle issues are filtered statistically later. "
-            "Most questionnaires deserve ZERO warnings.\n"
-            "Return AT MOST 3 warnings — only the most important ones. "
-            "'critical' = record unusable (impossible value / hard contradiction); "
-            "'warning' = likely transcription error worth re-checking. "
-            "'message' must be a short explanation in Persian.\n\n"
-        )
+        """Kept for backward compatibility; rules now live in ANOMALY_SYSTEM_INSTRUCTION."""
+        return f"Review {scope}.\n\n"
 
     @classmethod
     def check_anomalies(cls, answers, questions_meta, confidence_reasons=None, transcript=None):
-        # Build base prompt — dataset QC, not health assessment.
-        prompt = cls._anomaly_rules(scope="this section's answers")
+        parts = ["Review this section's extracted answers for data errors or contradictions."]
 
-        # Append field descriptions (options decoded so the model reasons about
-        # the clinical meaning behind each code)
         field_descriptions = []
         for q in questions_meta:
             vc = q["v_code"]
-            if vc not in answers or answers[vc] is None:
+            if vc in answers and answers[vc] is not None:
+                field_descriptions.append(cls._build_field_line(q, answers[vc]))
                 continue
-            field_descriptions.append(cls._build_field_line(q, answers[vc]))
-        if field_descriptions:
-            prompt += "Patient answers:\n" + "\n".join(field_descriptions) + "\n\n"
+            # Also collect any indexed entries if present in answers
+            prefix = f"{vc}_"
+            for k in sorted(answers.keys()):
+                if str(k).startswith(prefix) and answers[k] is not None:
+                    q_idx = dict(q, v_code=k)
+                    field_descriptions.append(cls._build_field_line(q_idx, answers[k]))
 
-        # Append confidence hints if available
+        if field_descriptions:
+            parts.append("<patient_answers>\n" + "\n".join(field_descriptions) + "\n</patient_answers>")
+
         if confidence_reasons:
-            hints = []
-            for vc, reason in confidence_reasons.items():
-                if reason:
-                    hints.append(f"- {vc}: {reason}")
+            hints = [f"- {vc}: {reason}" for vc, reason in confidence_reasons.items() if reason]
             if hints:
-                prompt += (
-                    "The extraction AI flagged the following fields as uncertain; "
-                    "pay extra attention to them:\n"
+                parts.append(
+                    "<uncertain_fields>\n"
                     + "\n".join(hints)
-                    + "\n\n"
+                    + "\n</uncertain_fields>"
                 )
 
-        # Verbatim transcript — helps the checker catch values mentioned in
-        # speech that were not extracted, and confirm suspicious readings.
         if transcript:
-            prompt += (
-                "Verbatim transcript of the recording (the authoritative record):\n"
-                + transcript
-                + "\n\n"
-            )
+            parts.append("<transcript>\n" + transcript + "\n</transcript>")
 
-        # Final instructions
-        prompt += (
-            "Return a JSON array of warnings. Each warning must have: "
-            "'v_code' (the code of the suspicious field), "
-            "'message' (short explanation in Persian), and "
-            "'severity' (either 'warning' or 'critical'). "
-            "If nothing is CLEARLY wrong, return an empty array [].\n"
-            "Output ONLY a valid JSON array, no other text."
-        )
+        prompt = "\n\n".join(parts)
 
         def _call(client, model):
-            return client.models.generate_content(
-                model=model,
-                contents=[prompt],
-                config=GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=PromptGenerator._format_warning_schema(),
-                    thinking_config=ThinkingConfig(thinking_level="low"),
-                ),
+            cfg = GenerateContentConfig(
+                system_instruction=ANOMALY_SYSTEM_INSTRUCTION,
+                response_mime_type="application/json",
+                response_schema=PromptGenerator._format_warning_schema(),
             )
+            tc = _build_thinking_config(model, "low")
+            if tc is not None:
+                cfg.thinking_config = tc
+            return client.models.generate_content(model=model, contents=[prompt], config=cfg)
 
         _t0 = time.monotonic()
         response = _run_with_failover(_call, config.ANOMALY_MODEL)
-        _record_usage(response)  # per-section sanity check
+        _record_usage(response)
 
         print("\n=== ANOMALY RAW RESPONSE ===")
         print(response.text)
@@ -407,22 +455,13 @@ class PromptGenerator:
 
     @classmethod
     def check_final_anomalies(cls, all_answers, all_questions_meta, confidence_reasons=None):
-        """Cross-section quality pass over ALL answers of a submission at submit
-        time — catches record-corrupting errors spanning sections (e.g. section
-        B says 'never smoked' while section C reports 10 pack-years).
+        """Cross-section quality pass over ALL answers of a submission at submit time."""
+        parts = [
+            "Review the COMPLETE set of answers for one respondent across ALL form sections. "
+            "No speech transcript is provided at this stage; judge physical possibility and cross-section consistency only."
+        ]
 
-        Deliberately transcript-free: by submit time the worker may have
-        corrected misheard values by hand, so stale speech must never be
-        judged against the answers. Transcripts live only in the per-section
-        check, where answers are seconds old and unedited.
-        """
-        prompt = cls._anomaly_rules(scope="the COMPLETE set of answers for one patient across ALL form sections")
-        prompt += (
-            "No speech transcript is provided at this stage. Judge the answers "
-            "against each other and physical possibility only.\n\n"
-        )
-
-        # All answered fields with section context.
+        section_blocks = []
         for section, questions_meta in all_questions_meta.items():
             answered = [
                 (q, all_answers[q["v_code"]])
@@ -431,48 +470,35 @@ class PromptGenerator:
             ]
             if not answered:
                 continue
-            prompt += f"[Section: {section}]\n"
+            lines = [f"[Section: {section}]"]
             for q, val in answered:
-                prompt += cls._build_field_line(q, val) + "\n"
-            prompt += "\n"
+                lines.append(cls._build_field_line(q, val))
+            section_blocks.append("\n".join(lines))
+
+        if section_blocks:
+            parts.append("<all_answers>\n" + "\n\n".join(section_blocks) + "\n</all_answers>")
 
         if confidence_reasons:
-            hints = [
-                f"- {vc}: {reason}"
-                for vc, reason in confidence_reasons.items()
-                if reason
-            ]
+            hints = [f"- {vc}: {reason}" for vc, reason in confidence_reasons.items() if reason]
             if hints:
-                prompt += (
-                    "The extraction AI flagged the following fields as uncertain; "
-                    "pay extra attention to them:\n"
-                    + "\n".join(hints)
-                    + "\n\n"
-                )
+                parts.append("<uncertain_fields>\n" + "\n".join(hints) + "\n</uncertain_fields>")
 
-        prompt += (
-            "Return a JSON array of warnings. Each warning must have: "
-            "'v_code' (the code of the suspicious field), "
-            "'message' (short explanation in Persian), and "
-            "'severity' (either 'warning' or 'critical'). "
-            "If nothing is CLEARLY wrong, return an empty array [].\n"
-            "Output ONLY a valid JSON array, no other text."
-        )
+        prompt = "\n\n".join(parts)
 
         def _call(client, model):
-            return client.models.generate_content(
-                model=model,
-                contents=[prompt],
-                config=GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=PromptGenerator._format_warning_schema(),
-                    thinking_config=ThinkingConfig(thinking_level="low"),
-                ),
+            cfg = GenerateContentConfig(
+                system_instruction=ANOMALY_SYSTEM_INSTRUCTION,
+                response_mime_type="application/json",
+                response_schema=PromptGenerator._format_warning_schema(),
             )
+            tc = _build_thinking_config(model, "low")
+            if tc is not None:
+                cfg.thinking_config = tc
+            return client.models.generate_content(model=model, contents=[prompt], config=cfg)
 
         _t0 = time.monotonic()
         response = _run_with_failover(_call, config.ANOMALY_MODEL)
-        _record_usage(response)  # final sanity check
+        _record_usage(response)
 
         print("\n=== [FINAL ANOMALY RAW RESPONSE] ===")
         print(response.text)
@@ -490,285 +516,263 @@ class PromptGenerator:
         data_props = {}
         conf_props = {}
         reason_props = {}
-        # Group questions by group_pair so we can add indexed keys
-        grouped = {}  # group_pair -> list of questions
-        for q in questions:
-            if q.group_pair:
-                grouped.setdefault(q.group_pair, []).append(q)
-
-        MAX_GROUP_ENTRIES = 6
-        # Track which vcodes are the base (non-indexed) ones for required lists
-        base_vcodes = set()
+        grouped = {}
+        base_vcodes = []
 
         for q in questions:
             vc = q.v_code
-            base_vcodes.add(vc)
-            data_props[vc] = {
-                "type": "string",
-                "nullable": True,
-                "description": (q.question_text_fa[:120] if q.question_text_fa else ""),
-            }
-            conf_props[vc] = {
-                "type": "number",
-                "nullable": True,
-                "minimum": 0.0,
-                "maximum": 1.0,
-                "description": f"Confidence for {vc}",
-            }
-            reason_props[vc] = {
-                "type": "string",
-                "description": f"Reason why confidence is less than 1 for {vc}. Empty string if confidence is 1.",
-            }
+            base_vcodes.append(vc)
+            if q.group_pair:
+                grouped.setdefault(q.group_pair, []).append(q)
 
-        # Add indexed keys for grouped questions (M1_1, M3_1, etc.) as OPTIONAL
-        for gp, gp_questions in grouped.items():
-            for idx in range(0, MAX_GROUP_ENTRIES):
+            prop = {"type": "string", "nullable": True}
+            if q.response_type in ("Categorical", "Dichotomous"):
+                opts = PromptGenerator._parse_coding_options(q.coding_options)
+                if opts and len(opts) <= 15:
+                    prop["enum"] = [str(k) for k in opts.keys()] + ["N/A"]
+
+            data_props[vc] = prop
+            conf_props[vc] = {"type": "number", "nullable": True, "minimum": 0.0, "maximum": 1.0}
+            reason_props[vc] = {"type": "string"}
+
+        # Preserve optional indexed slots ONLY if DB questions carry group_pair
+        # (item 1 -> plain v_code; items 2..6 -> _1.._5; no _0 collision).
+        MAX_GROUP_ENTRIES = 6
+        for _gp, gp_questions in grouped.items():
+            for idx in range(1, MAX_GROUP_ENTRIES):
                 for q in gp_questions:
                     vc_idx = f"{q.v_code}_{idx}"
-                    data_props[vc_idx] = {
-                        "type": "string",
-                        "nullable": True,
-                        "description": f"Indexed entry {idx} for {q.v_code} (group: {gp})",
-                    }
+                    prop = {"type": "string", "nullable": True}
+                    if q.response_type in ("Categorical", "Dichotomous"):
+                        opts = PromptGenerator._parse_coding_options(q.coding_options)
+                        if opts and len(opts) <= 15:
+                            prop["enum"] = [str(k) for k in opts.keys()] + ["N/A"]
+                    data_props[vc_idx] = prop
                     conf_props[vc_idx] = {
                         "type": "number",
                         "nullable": True,
                         "minimum": 0.0,
                         "maximum": 1.0,
-                        "description": f"Confidence for {vc_idx}",
                     }
-                    reason_props[vc_idx] = {
-                        "type": "string",
-                        "description": f"Reason for {vc_idx}. Empty string if confidence is 1.",
-                    }
+                    reason_props[vc_idx] = {"type": "string"}
 
-        schema = {
+        return {
             "type": "object",
             "properties": {
                 "transcript": {"type": "string"},
                 "data": {
                     "type": "object",
                     "properties": data_props,
-                    "required": list(base_vcodes),
+                    "required": base_vcodes,
                 },
                 "confidence": {
                     "type": "object",
                     "properties": conf_props,
-                    "required": list(base_vcodes),
+                    "required": base_vcodes,
                 },
                 "confidence_reasons": {
                     "type": "object",
                     "properties": reason_props,
-                    "required": list(base_vcodes),
+                    "required": base_vcodes,
                 },
             },
             "required": ["transcript", "data", "confidence", "confidence_reasons"],
         }
 
-        return schema
-
     @staticmethod
-    def generate_section_prompt(questions):
+    def generate_section_prompt(questions, known_answers=None):
         specs = []
-        # Detect grouped questions
-        grouped = {}  # group_pair -> list of v_codes
+        grouped = {}
         for q in questions:
             if q.group_pair:
                 grouped.setdefault(q.group_pair, []).append(q)
 
-        for q in questions:
-            if q.manual_prompt:
-                specs.append(f"CODE {q.v_code}: {q.manual_prompt}")
-                continue
-
+        for idx, q in enumerate(questions, start=1):
+            q_text = (q.question_text_fa or "").strip()
+            unit = (q.unit or "").strip()
             q_type = q.response_type
-            q_text = q.question_text_fa or ""
-            unit = q.unit or ""
+
             group_note = ""
             if q.group_pair:
-                partners = grouped[q.group_pair]
-                partner_codes = [p.v_code for p in partners if p.v_code != q.v_code]
+                partner_codes = [p.v_code for p in grouped[q.group_pair] if p.v_code != q.v_code]
                 group_note = (
-                    f" [GROUPED: '{q.group_pair}' — this question can have multiple answers. "
-                    f"If the speaker mentions multiple items, extract each as {q.v_code}_0, {q.v_code}_1, etc. "
-                    f"Group partners: {', '.join(partner_codes)}. Use the same index for each partner. "
-                    f"IMPORTANT: Only return entries for items actually mentioned. Do NOT return null for unused indices. "
-                    f"If only 1 medicine is mentioned, return only {q.v_code} (plain, no index). "
-                    f"If 2 medicines are mentioned, return {q.v_code} and {q.v_code}_1 only."
+                    f" | [Repeated group '{q.group_pair}'"
+                    + (f" with {', '.join(partner_codes)}" if partner_codes else "")
+                    + f": 1st -> {q.v_code}, 2nd -> {q.v_code}_1, 3rd -> {q.v_code}_2...; omit unused _1.._5 keys]"
                 )
+
+            if q.manual_prompt:
+                specs.append(f"[{idx}] {q.v_code} | {q_text} | Custom rule: {q.manual_prompt}{group_note}")
+                continue
+
+            opts = PromptGenerator._parse_coding_options(q.coding_options)
+            opt_str = ", ".join(f"{k}={v}" for k, v in opts.items()) if opts else ""
 
             if q_type == "MultiSelect":
-                if q.coding_options:
-                    try:
-                        opts = (
-                            json.loads(q.coding_options)
-                            if isinstance(q.coding_options, str)
-                            else q.coding_options
-                        )
-                    except Exception:
-                        opts = {}
-                    option_list = ", ".join(f"{k}={v}" for k, v in opts.items())
-                    rule = (
-                        f"Return ONLY a comma-separated list of the integer codes that are mentioned. "
-                        f"Options: {option_list}. If none mentioned, return null. Example: '1,3,5'."
-                    )
-                else:
-                    rule = "Return a comma-separated list of codes mentioned. If none, return null."
-                specs.append(
-                    f"CODE {q.v_code} | Question: {q_text} | Rule: {rule}{group_note}"
+                rule = (
+                    f"MultiSelect [{opt_str}] -> comma-separated option codes (e.g. '1,3') or null"
+                    if opt_str
+                    else "MultiSelect -> comma-separated codes or null"
                 )
-
             elif q_type in ("Categorical", "Dichotomous"):
-                if q.coding_options:
-                    try:
-                        opts = (
-                            json.loads(q.coding_options)
-                            if isinstance(q.coding_options, str)
-                            else q.coding_options
-                        )
-                    except Exception:
-                        opts = {}
-                    option_list = ", ".join(f"{k}={v}" for k, v in opts.items())
-                    rule = f"Return ONLY the integer code. Options: {option_list}. If not mentioned, return null."
-                else:
-                    rule = "Return the code exactly as heard. If missing, return null."
-                specs.append(
-                    f"CODE {q.v_code} | Question: {q_text} | Rule: {rule}{group_note}"
+                rule = (
+                    f"Single choice [{opt_str}] -> one option code or null"
+                    if opt_str
+                    else "Single option code or null"
                 )
-
             elif q_type in ("Numeric", "Continuous"):
-                if unit:
-                    unit_clean = unit.strip().replace(" ", "")
-                    rule = (
-                        f"Extract the numeric value. The expected unit is '{unit_clean}'. "
-                        f"If the speaker mentions a value in a different unit (e.g., متر, میلی‌متر), "
-                        f"convert it to {unit_clean} accurately. "
-                        f"If no unit is mentioned, assume the value is already in {unit_clean}. "
-                        f"Return only the final numeric value (no unit). If missing, return null."
-                    )
-                else:
-                    rule = "Extract the numeric value. Remove any spoken unit. If missing, return null."
-                specs.append(
-                    f"CODE {q.v_code} | Question: {q_text} | Rule: {rule}{group_note}"
+                rule = (
+                    f"Number only (expected unit: {unit}; convert if spoken in a different unit)"
+                    if unit
+                    else "Number only (no unit text)"
                 )
-
             elif q_type == "Date":
-                rule = "Format as YYYY-MM-DD. If only year, use YYYY-01-01. If missing, return null."
-                specs.append(
-                    f"CODE {q.v_code} | Question: {q_text} | Rule: {rule}{group_note}"
-                )
-
+                rule = "Iranian Shamsi (Jalali) date YYYY-MM-DD (year-only -> YYYY-01-01)"
             elif q_type == "Text":
-                rule = "Return the exact answer phrase. If missing, return null."
-                specs.append(
-                    f"CODE {q.v_code} | Question: {q_text} | Rule: {rule}{group_note}"
-                )
-
+                rule = "Exact short Farsi phrase or null"
             else:
-                specs.append(
-                    f"CODE {q.v_code} | Question: {q_text} | Type: {q_type}. Extract the value, return null if missing.{group_note}"
-                )
+                rule = f"Type={q_type}; extract value or null"
 
-        # Dependency rules from questions.visibility_rules (JSONB). These are
-        # binding — the backend re-checks them after extraction, but telling
-        # the model up front avoids wasted or contradictory values.
+            specs.append(f"[{idx}] {q.v_code} | {q_text} | {rule}{group_note}")
+
         dep_lines = []
+        opt_constraint_lines = []
+        referenced_parents = set()
+
         for q in questions:
             rules = parse_rules(getattr(q, "visibility_rules", None))
             if not rules:
                 continue
-            rule_strs = [
-                "[" + " OR ".join(f"{r['v_code']}={v}" for v in r["values"]) + "]"
-                for r in rules["rules"]
-            ]
+
+            rule_strs = []
+            for r in rules["rules"]:
+                referenced_parents.add(r["v_code"])
+                cond = " OR ".join(f"{r['v_code']}={v}" for v in r["values"])
+                rule_strs.append(f"({cond})")
+                if r.get("deactive_options"):
+                    disabled = ", ".join(str(o) for o in r["deactive_options"])
+                    opt_constraint_lines.append(
+                        f"- On {q.v_code}: if ({cond}), options [{disabled}] are DISABLED — never select them."
+                    )
+
             joiner = " OR " if rules["logic"] == "any" else " AND "
             dep_lines.append(
-                f"{q.v_code}: applies only if " + joiner.join(rule_strs)
-                + "; if the condition is not satisfied return \"N/A\" for it."
-            )
-        if dep_lines:
-            specs.append(
-                "\nDEPENDENCY RULES (a question that does not apply must be \"N/A\"):\n"
-                + "\n".join(dep_lines)
+                f"- {q.v_code} applies ONLY if {joiner.join(rule_strs)}; otherwise return \"N/A\"."
             )
 
-        prompt = (
-            "You are a medical data entry assistant. "
-            "Transcribe the audio in Farsi and analyze it and extract answers according to the rules below.\n\n"
-            + "\n".join(specs)
-            + "\n\n"
-            "IMPORTANT: For each rule, extract ONLY what is actually said on the recording. "
-            "Never guess, infer, or fill in a value that is not clearly spoken. "
-            "If a field is not mentioned or is unclear, return null for that field. "
-            "Do not invent or fabricate answers.\n\n"
-            "TRANSCRIPT: Provide a FULL, VERBATIM transcript of the speech in Farsi. "
-            "Transcribe every word that is said, exactly as spoken, without summarizing, "
-            "correcting, or editing. The transcript is the official record of the recording "
-            "and will be used to recover any field that could not be extracted. "
-            "If a field is unclear, still extract every other field and leave only the "
-            "unclear fields as null.\n\n"
-            "CONDITIONAL QUESTIONS: Some questions only apply when another answer "
-            "qualifies (for example, 'at what age did you quit smoking?' only applies "
-            "if the patient smoked and later stopped). If what was said makes a "
-            "question clearly NOT APPLICABLE, set its value to exactly \"N/A\" with "
-            "confidence 1 and reason \"غیرمرتبط\". Only do this when another stated "
-            "answer rules the question out — never merely because the value was not "
-            "mentioned. The questions listed under DEPENDENCY RULES are binding: "
-            "when their condition is not satisfied by the stated answers, that "
-            "field MUST be \"N/A\".\n\n"
-            "For every field also provide a confidence score between 0 and 1 "
-            "(0 = completely guessing, 1 = absolutely certain). "
-            "The confidence must be below 1 whenever the value was hard to hear, "
-            "ambiguous, or inferred. "
-            "Additionally, for each field provide a short reason (in Persian or English) explaining "
-            "why the confidence is lower than 1. If confidence is 1, the reason must be an empty string."
+        sections = [
+            f"<current_shamsi_date>{_today_jalali_str()}</current_shamsi_date>",
+            "<questions>\n" + "\n".join(specs) + "\n</questions>",
+        ]
+
+        if known_answers and referenced_parents:
+            ctx_lines = [
+                f"- {p} = {known_answers[p]}"
+                for p in sorted(referenced_parents)
+                if known_answers.get(p) not in (None, "")
+            ]
+            if ctx_lines:
+                sections.append("<prior_answers>\n" + "\n".join(ctx_lines) + "\n</prior_answers>")
+
+        if dep_lines:
+            sections.append("<dependency_rules>\n" + "\n".join(dep_lines) + "\n</dependency_rules>")
+
+        if opt_constraint_lines:
+            sections.append(
+                "<option_constraints>\n" + "\n".join(opt_constraint_lines) + "\n</option_constraints>"
+            )
+
+        sections.append(
+            "Transcribe the user's Farsi recording verbatim and extract all stated answers for the questions above."
         )
-        return prompt
+        return "\n\n".join(sections)
 
     @staticmethod
-    def process_audio(audio_path, questions):
-        """Process audio - supports WebM, M4A, OGG, and WAV formats."""
-        
-        # Determine MIME type from file extension
+    def _sanitize_extraction(parsed, questions):
+        """Normalize minor formatting slips (e.g. Persian digits) deterministically."""
+        if not isinstance(parsed, dict):
+            return parsed
+
+        q_by_vcode = {q.v_code: q for q in questions}
+        data = parsed.get("data")
+        if isinstance(data, dict):
+            for key, val in list(data.items()):
+                if val is None:
+                    continue
+                s = str(val).strip()
+                if not s:
+                    data[key] = None
+                    continue
+                if s.upper() == "N/A":
+                    data[key] = "N/A"
+                    continue
+
+                base_vc = re.sub(r"_\d+$", "", key)
+                q = q_by_vcode.get(base_vc)
+                q_type = q.response_type if q else None
+
+                if q_type in ("Numeric", "Continuous", "Date", "Categorical", "Dichotomous", "MultiSelect"):
+                    s = s.translate(_PERSIAN_ARABIC_DIGITS)
+                if q_type == "MultiSelect":
+                    s = ",".join(t.strip() for t in s.split(",") if t.strip())
+                    s = s or None
+                elif q_type in ("Numeric", "Continuous"):
+                    s = s.replace(",", "")
+                data[key] = s
+
+        conf = parsed.get("confidence")
+        if isinstance(conf, dict):
+            for key, val in list(conf.items()):
+                if val is None:
+                    continue
+                try:
+                    conf[key] = max(0.0, min(1.0, float(val)))
+                except (TypeError, ValueError):
+                    conf[key] = None
+
+        return parsed
+
+    @staticmethod
+    def process_audio(audio_path, questions, known_answers=None):
+        """Process audio - supports WebM, M4A, OGG, WAV, and MP3 formats."""
         file_ext = os.path.splitext(audio_path)[1].lower()
-        
         mime_type_map = {
-            '.webm': 'audio/webm',
-            '.m4a': 'audio/mp4',  # Gemini accepts audio/mp4 for M4A files
-            '.mp4': 'audio/mp4',
-            '.ogg': 'audio/ogg',
-            '.wav': 'audio/wav',
-            '.mp3': 'audio/mp3',
+            ".webm": "audio/webm",
+            ".m4a": "audio/mp4",
+            ".mp4": "audio/mp4",
+            ".ogg": "audio/ogg",
+            ".wav": "audio/wav",
+            ".mp3": "audio/mp3",
         }
-        
-        mime_type = mime_type_map.get(file_ext, 'audio/wav')
-        
+        mime_type = mime_type_map.get(file_ext, "audio/wav")
 
         with open(audio_path, "rb") as f:
             audio_bytes = f.read()
-        
-        # Log format for debugging
+
         print(f"[ai_engine] Processing audio: {audio_path} ({mime_type}, size: {len(audio_bytes)} bytes)")
-        
+
         audio_part = Part.from_bytes(data=audio_bytes, mime_type=mime_type)
-        
-        prompt_text = PromptGenerator.generate_section_prompt(questions)
+        prompt_text = PromptGenerator.generate_section_prompt(questions, known_answers=known_answers)
         schema = PromptGenerator._build_response_schema(questions)
-        
+
         def _call(client, model):
+            cfg = GenerateContentConfig(
+                system_instruction=SOLO_AUDIO_SYSTEM_INSTRUCTION,
+                response_mime_type="application/json",
+                response_schema=schema,
+            )
+            tc = _build_thinking_config(model, "low")
+            if tc is not None:
+                cfg.thinking_config = tc
             return client.models.generate_content(
                 model=model,
-                contents=[prompt_text, audio_part],
-                config=GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    thinking_config=ThinkingConfig(thinking_level="minimal"),
-                ),
+                contents=[audio_part, prompt_text],
+                config=cfg,
             )
 
         _t0 = time.monotonic()
         response = _run_with_failover(_call, config.AUDIO_MODEL)
-        _record_usage(response)  # voice process: audio sent -> JSON responses
+        _record_usage(response)
 
         print("\n=== RAW RESPONSE ===")
         try:
@@ -778,15 +782,22 @@ class PromptGenerator:
         print("=== END RAW ===")
         print(f"[ai_engine] voice process (audio -> JSON) took {time.monotonic() - _t0:.2f} s\n")
 
-        return json.loads(response.text)
+        parsed = json.loads(response.text)
+        return PromptGenerator._sanitize_extraction(parsed, questions)
 
     @staticmethod
     def _health_schema():
         return {
             "type": "object",
             "properties": {
-                "summary": {"type": "string", "description": "2-3 sentence Persian closing note from the reviewing physician"},
-                "health_score": {"type": "integer", "description": "0-100 overall health assessment based strictly on the data"},
+                "summary": {
+                    "type": "string",
+                    "description": "2-3 sentence Persian closing note from the reviewing physician",
+                },
+                "health_score": {
+                    "type": "integer",
+                    "description": "0-100 overall health assessment based strictly on the data",
+                },
                 "overall_status": {"type": "string", "enum": ["good", "watch", "attention"]},
                 "sections": {
                     "type": "array",
@@ -794,9 +805,16 @@ class PromptGenerator:
                     "items": {
                         "type": "object",
                         "properties": {
-                            "title": {"type": "string", "description": "Persian domain name, e.g. قلب و عروق"},
+                            "title": {
+                                "type": "string",
+                                "description": "Persian domain name, e.g. قلب و عروق",
+                            },
                             "status": {"type": "string", "enum": ["good", "watch", "attention"]},
-                            "points": {"type": "array", "items": {"type": "string"}, "description": "Precise clinical findings, each referencing the specific answer"},
+                            "points": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Precise clinical findings, each referencing the specific answer",
+                            },
                         },
                         "required": ["title", "status", "points"],
                     },
@@ -806,7 +824,16 @@ class PromptGenerator:
                 "keep_doing": {"type": "array", "items": {"type": "string"}},
                 "when_to_see_doctor": {"type": "array", "items": {"type": "string"}},
             },
-            "required": ["summary", "health_score", "overall_status", "sections", "start_doing", "stop_doing", "keep_doing", "when_to_see_doctor"],
+            "required": [
+                "summary",
+                "health_score",
+                "overall_status",
+                "sections",
+                "start_doing",
+                "stop_doing",
+                "keep_doing",
+                "when_to_see_doctor",
+            ],
         }
 
     @staticmethod
@@ -821,40 +848,14 @@ class PromptGenerator:
             demo += f" | تاریخ تولد (شمسی): {birth}"
 
         parts = [
-            "نقش تو: پزشک داخلی باتجربه‌ای که نتایج پرسشنامه غربالگری سلامت یک فرد را دقیق بررسی می‌کند — همان‌طور که جواب آزمایش خون را خط به خط می‌خواند.",
-            "هر پاسخ را با دانش بالینی بسنج، مقادیر را با دامنه‌های طبیعی مقایسه کن، پاسخ‌های مرتبط را با هم ترکیب و تحلیل کن (مثلاً سیگار + سابقه خانوادگی + فشار خون)، و الگوهای پنهان را پیدا کن.",
+            f"تاریخ امروز (شمسی): {_today_jalali_str()}",
+            f"مشخصات فرد: {demo}",
             "",
-            f"مشخصات بیمار: {demo}",
-            "",
-            "پاسخ‌های پرسشنامه (کد سوال، متن سوال، پاسخِ رمزگشایی‌شده، معنی گزینه‌ها). تاریخ‌ها شمسی هستند (مثلاً 1362 یعنی سال ۱۳۶۲ خورشیدی):",
+            "پاسخ‌های پرسشنامه (کد سوال، متن سوال، پاسخ رمزگشایی‌شده، معنی گزینه‌ها — تاریخ‌ها شمسی هستند):",
         ]
         parts.extend(qa_lines)
-
-        parts.append("""
-قواعد تحلیل:
-1. سطر به سطر: هر پاسخ را تحلیل کن؛ مقدار طبیعی است یا نه؟ الگوی خطر دارد؟ با پاسخ دیگری تناقض دارد؟
-2. ترکیب‌ها: پاسخ‌های مرتبط را با هم بسنج و پیامدهای ترکیبی را بگو.
-3. ارجاع دقیق: هر یافته باید مستقیماً به کد سوال یا پاسخ مشخصی ارجاع بدهد. یافته کلی و بی‌ربط مطلقاً ممنوع است.
-4. واقع‌بینی: اگر داده برای قضاوت کافی نیست، صادقانه بنویس «نیاز به اندازه‌گیری یا آزمایش تکمیلی دارد» به‌جای حدس زدن. هیچ علامت، بیماری یا عددی از خودت نساز.
-5. «N/A» یعنی سوال به این بیمار مرتبط نبوده — هرگز آن را مشکل تلقی نکن.
-6. لحن: گزارش پزشک به بیمار — مطمئن، تخصصی، شفاف، آرام. نه وحشت‌آفرین، نه سطحی و شعاری. از کلمات ترسناک پرهیز کن؛ به‌جای «خطر» بنویس «قابل پیگیری» یا «نیاز به توجه».
-7. مهم: هیچ‌جا به هوش مصنوعی، مدل زبانی، سیستم یا نحوه تولید این گزارش اشاره نکن. گزارش باید دقیقاً مثل گزارشی باشد که یک پزشک نوشته است.
-8. از کلی‌گویی خالی (مثل «حالتان خوب است، مراقب باشید») پرهیز کن. هر جمله باید محتوای بالینی مشخص داشته باشد.
-9. توصیه‌ها باید عملی، مشخص و متناسب با یافته‌های همین بیمار باشند — نه توصیه‌های عمومی که برای هر کسی صادق است.
-10. تمام متن خروجی فارسی است؛ کلیدهای JSON انگلیسی می‌مانند.
-11. هدف ترساندن فرد نیست، فقط برای تحلیل کلی سلامت فرد بر نتایج پرسشنامه غربالگری است. مشکلات کوچک را در نظر نگیر.
-
-ساختار خروجی (فقط JSON معتبر):
-- summary: جمع‌بندی ۲-۳ جمله‌ای نهایی پزشک؛ صادقانه، آرام و مشخص (برای ایمیل هم استفاده می‌شود).
-- health_score: عدد ۰ تا ۱۰۰؛ ارزیابی کلی فقط بر اساس همین داده‌ها.
-- overall_status: "good" (وضعیت رضایت‌بخش)، "watch" (چند مورد قابل پیگیری)، "attention" (مواردی نیاز به توجه جدی‌تر دارند).
-- sections: تا ۸ محور بالینی که در پرسشنامه وجود دارد (مثلاً قلب و عروق، تنفس، متابولیسم و دیابت، سلامت روان و خواب، دهان و دندان، سوانح و جراحی، سبک زندگی). هر محور: title، status، points (یافته‌های دقیق با ذکر کد سوال، معنی بالینی و اینکه چرا مهم است).
-- start_doing: کارهای مشخص که باید همین حالا شروع کند (هر آیتم یک جمله عملی).
-- stop_doing: کارهایی که باید قطع یا کم کند و چرا.
-- keep_doing: چیزهایی که خوب پیش می‌رود و باید ادامه دهد.
-- when_to_see_doctor: شرایط یا علائمی که مراجعه به پزشک را ضروری می‌کند؛ فقط موارد واقعاً لازم. اگر چیزی لازم نیست، آرایه خالی.
-""")
-
+        parts.append("")
+        parts.append("تحلیل بالینی کامل و دقیق را بر اساس این داده‌ها تولید کن.")
         return "\n".join(parts)
 
     @classmethod
@@ -864,11 +865,15 @@ class PromptGenerator:
 
         def _call(client, model):
             cfg = GenerateContentConfig(
+                system_instruction=HEALTH_SYSTEM_INSTRUCTION,
                 response_mime_type="application/json",
                 response_schema=schema,
-                temperature=0.3,
-                thinking_config=ThinkingConfig(thinking_level="high"),
             )
+            if not _is_gemini_3_or_newer(model):
+                cfg.temperature = 0.3
+            tc = _build_thinking_config(model, "high")
+            if tc is not None:
+                cfg.thinking_config = tc
             return client.models.generate_content(model=model, contents=[prompt], config=cfg)
 
         _t0 = time.monotonic()
@@ -879,9 +884,16 @@ class PromptGenerator:
             data = json.loads(resp.text)
         except Exception as e:
             print(f"[health] parse failed: {e}")
-            data = {"summary": resp.text[:500], "health_score": None, "overall_status": "watch",
-                    "sections": [], "start_doing": [], "stop_doing": [], "keep_doing": [], "when_to_see_doctor": []}
-        # normalize
+            data = {
+                "summary": resp.text[:500],
+                "health_score": None,
+                "overall_status": "watch",
+                "sections": [],
+                "start_doing": [],
+                "stop_doing": [],
+                "keep_doing": [],
+                "when_to_see_doctor": [],
+            }
         data["summary"] = (data.get("summary") or "").strip()
         for k in ("start_doing", "stop_doing", "keep_doing", "when_to_see_doctor"):
             data[k] = [str(x) for x in (data.get(k) or []) if x]
