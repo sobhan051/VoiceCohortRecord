@@ -2,10 +2,12 @@ fastapi
 uvicorn
 sqlalchemy
 psycopg2-binary
+psycopg[binary]
 google-genai
 python-dotenv
 python-multipart
 requests
+httpx
 jdatetime
 pandas
 openpyxl
