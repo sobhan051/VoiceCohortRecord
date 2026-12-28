@@ -38,6 +38,8 @@ class Section(Base):
     max_recording_seconds = Column(Integer, nullable=False, default=300)
     depends_on_vcode = Column(String(20), nullable=True)
     depends_on_value = Column(String, nullable=True)
+    skip_if_vcode = Column(String(20), nullable=True)
+    skip_if_value = Column(String, nullable=True)
 
 
 class Question(Base):

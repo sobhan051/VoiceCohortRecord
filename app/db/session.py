@@ -1,7 +1,7 @@
 """Database engine, session factory, and the FastAPI ``get_db`` dependency."""
 import os
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import DATABASE_URL
@@ -32,6 +32,19 @@ engine = create_engine(
     pool_pre_ping=True,
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def ensure_section_columns():
+    """Ensure the sections table has every column used by the current model."""
+    statements = (
+        "ALTER TABLE sections ADD COLUMN IF NOT EXISTS max_recording_seconds "
+        "INTEGER NOT NULL DEFAULT 300",
+        "ALTER TABLE sections ADD COLUMN IF NOT EXISTS skip_if_vcode VARCHAR(20)",
+        "ALTER TABLE sections ADD COLUMN IF NOT EXISTS skip_if_value VARCHAR",
+    )
+    with engine.begin() as conn:
+        for statement in statements:
+            conn.execute(text(statement))
 
 
 def get_db():

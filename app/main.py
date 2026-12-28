@@ -10,15 +10,16 @@ from fastapi.staticfiles import StaticFiles
 from app import models
 from app.core.config import STATIC_DIR, UPLOAD_DIR
 from app.db.base import Base
-from app.db.session import engine
+from app.db.session import engine, ensure_section_columns
 from app.routers import admin, auth, export, health, pages, questionnaire
 
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Voice Cohort Record")
 
-    # Tables are created on startup; there are no migrations.
+    # Tables are created on startup; missing columns are added below.
     Base.metadata.create_all(bind=engine)
+    ensure_section_columns()
 
     # Ensure the temporary upload directory exists.
     os.makedirs(UPLOAD_DIR, exist_ok=True)
