@@ -522,13 +522,13 @@ class PromptGenerator:
 
         # Add indexed keys for grouped questions (M1_1, M3_1, etc.) as OPTIONAL
         for gp, gp_questions in grouped.items():
-            for idx in range(1, MAX_GROUP_ENTRIES):
+            for idx in range(0, MAX_GROUP_ENTRIES):
                 for q in gp_questions:
                     vc_idx = f"{q.v_code}_{idx}"
                     data_props[vc_idx] = {
                         "type": "string",
                         "nullable": True,
-                        "description": f"Additional entry {idx+1} for {q.v_code} (group: {gp})",
+                        "description": f"Indexed entry {idx} for {q.v_code} (group: {gp})",
                     }
                     conf_props[vc_idx] = {
                         "type": "number",

@@ -787,6 +787,7 @@ def process_voice(
         if sub_id:
             delete_section_responses(db, sub_id, questions)
 
+        processed_slots = set()
         # Save responses
         for v_code, val in extracted_data.items():
             if val is None:
@@ -794,6 +795,7 @@ def process_voice(
 
             group_idx = None
             storage_vcode = v_code
+            base_vcode = v_code
 
             # Handle indexed v_codes like "D1_1"
             match = re.match(r'^(.+?)_(\d+)$', v_code)
@@ -813,6 +815,12 @@ def process_voice(
                 # If this is a grouped question, default to group_index=0
                 if q and q.group_pair:
                     group_idx = 0
+
+            # Avoid storing the same group slot twice (e.g. both "D1" and "D1_0").
+            slot = (base_vcode, group_idx)
+            if slot in processed_slots:
+                continue
+            processed_slots.add(slot)
 
             if q:
                 upsert_response(
