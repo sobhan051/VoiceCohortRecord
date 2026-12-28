@@ -94,6 +94,42 @@ function enterDashboard(user) {
         document.getElementById('user-info').textContent =
             `${user.first_name || ''} ${user.last_name || ''}`.trim() || user.national_code;
         loadUserDashboard();
+        maybeShowIntroVideo();
+    }
+}
+
+// ---------- First-login guided tour (localStorage only, per device) ----------
+// ponytail: interactive tour over the real UI — no media files to record or host
+function maybeShowIntroVideo() {
+    let seen = null;
+    try { seen = localStorage.getItem('vcr_seen_dashboard_video'); } catch (e) {}
+    if (seen) return;
+    startDashboardTour(false);
+}
+
+function dashboardTourSteps() {
+    return [
+        { selector: '#open-forms-block', title: 'شروع پرسشنامه', text: 'فرم‌های قابل تکمیل اینجا هستند. روی «شروع پرسشنامه» بزنید تا وارد صفحه سوالات شوید.' },
+        { selector: '#user-content table', title: 'پرسشنامه‌های شما', text: 'پرسشنامه‌های نیمه‌تمام را از اینجا با «ادامه» پیگیری کنید.' },
+        { selector: '#dashboard-tour-replay', title: 'دیدن دوباره راهنما', text: 'هر وقت خواستید این تور را دوباره ببینید، روی همین دکمه «راهنما» بالای صفحه بزنید.' },
+    ];
+}
+
+function startDashboardTour(manual) {
+    if (typeof window.startTour !== 'function') return;
+    const finish = () => { try { localStorage.setItem('vcr_seen_dashboard_video', '1'); } catch (e) {} };
+    if (!manual) {
+        // Wait for the dashboard content (async render) before stepping.
+        let tries = 0;
+        const wait = setInterval(() => {
+            tries++;
+            if (document.getElementById('open-forms-block') || tries > 40) {
+                clearInterval(wait);
+                window.startTour(dashboardTourSteps(), finish);
+            }
+        }, 250);
+    } else {
+        window.startTour(dashboardTourSteps(), finish);
     }
 }
 
@@ -730,7 +766,7 @@ async function loadFormSections() {
                      onclick="selectSection('${s.section_id}')">
                     <div>
                         <p class="font-bold text-gray-800 text-sm">${s.name_fa}</p>
-                        <p class="text-xs text-gray-500">${s.section_key} — ترتیب ${s.sort_order}</p>
+                        <p class="text-xs text-gray-500">${s.section_key} — ترتیب ${s.sort_order} — سقف ضبط ${s.max_recording_seconds || 300} ثانیه</p>
                     </div>
                     <div class="flex gap-1 shrink-0">
                         <button onclick="event.stopPropagation(); editSection('${s.section_id}')" class="p-1.5 rounded-lg hover:bg-blue-50 text-blue-600" aria-label="ویرایش"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg></button>
@@ -838,6 +874,7 @@ async function showSectionModal(sectionData) {
     document.getElementById('section-key').value = sectionData?.section_key || '';
     document.getElementById('section-name').value = sectionData?.name_fa || '';
     document.getElementById('section-order').value = sectionData?.sort_order ?? 0;
+    document.getElementById('section-max-sec').value = sectionData?.max_recording_seconds ?? 300;
     document.getElementById('section-dep-vcode').value = sectionData?.depends_on_vcode || '';
     document.getElementById('section-dep-value').value = sectionData?.depends_on_value || '';
 
@@ -885,6 +922,7 @@ document.getElementById('section-form').addEventListener('submit', async (e) => 
         section_key: document.getElementById('section-key').value,
         name_fa: document.getElementById('section-name').value,
         sort_order: parseInt(document.getElementById('section-order').value) || 0,
+        max_recording_seconds: Math.max(10, Math.min(3600, parseInt(document.getElementById('section-max-sec').value) || 300)),
         depends_on_vcode: document.getElementById('section-dep-vcode').value || null,
         depends_on_value: document.getElementById('section-dep-value').value || null,
     };
@@ -1130,17 +1168,6 @@ function renderExportView(container, tables) {
                 <div id="exp-columns-list" class="space-y-2"></div>
             </div>
 
-            <div id="exp-join-area" class="mb-4 hidden">
-                <label class="block text-sm font-bold mb-2">ادغام جدول‌ها (Join) — اختیاری</label>
-                <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
-                    <div>
-                        <label class="block text-xs text-gray-500 mb-1">کلید مشترک (اختیاری)</label>
-                        <input id="exp-join-key" type="text" class="w-full border rounded-xl p-2" placeholder="مثلاً: user_id">
-                    </div>
-                </div>
-                <p class="text-xs text-gray-500 mt-1">اگر بیش از یک جدول انتخاب شده و کلید مشترک خالی باشد، ضرب دکارتی استفاده می‌شود.</p>
-            </div>
-
             <div class="flex flex-wrap items-center gap-3">
                 <button onclick="runExport()" class="bg-blue-600 hover:bg-blue-700 text-white px-6 py-2.5 rounded-xl text-sm font-bold inline-flex items-center gap-2">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
@@ -1165,15 +1192,12 @@ function expRebuildColumns() {
     const checked = Array.from(document.querySelectorAll('.exp-table-cb:checked')).map(cb => cb.value);
     const colsArea = document.getElementById('exp-columns-area');
     const colsList = document.getElementById('exp-columns-list');
-    const joinArea = document.getElementById('exp-join-area');
 
     if (checked.length === 0) {
         colsArea.classList.add('hidden');
-        joinArea.classList.add('hidden');
         return;
     }
     colsArea.classList.remove('hidden');
-    joinArea.classList.toggle('hidden', checked.length < 2);
 
     colsList.innerHTML = checked.map(name => {
         const t = exportTablesCache.find(x => x.name === name);
@@ -1216,9 +1240,8 @@ function expGatherPayload() {
             .map(cb => cb.value);
         if (cols.length > 0) columns[name] = cols;
     });
-    const join_key = document.getElementById('exp-join-key')?.value?.trim() || null;
 
-    return { format, filename, payload: { tables, columns, join_key } };
+    return { format, filename, payload: { tables, columns } };
 }
 
 async function runExport() {
@@ -1291,6 +1314,7 @@ async function exportFullPgdump() {
 }
 
 // ---------- Expose to global scope ----------
+window.startDashboardTour = startDashboardTour;
 window.handleLogout = handleLogout;
 window.showAdminSection = showAdminSection;
 window.toggleAdminSidebar = toggleAdminSidebar;

@@ -73,6 +73,7 @@ def get_form(form_id: str = None, db: Session = Depends(get_db)):
             "name_fa": s.name_fa,
             "depends_on_vcode": s.depends_on_vcode,
             "depends_on_value": s.depends_on_value,
+            "max_recording_seconds": getattr(s, "max_recording_seconds", None) or 300,
             "questions": qs
         })
 
@@ -182,6 +183,21 @@ def check_section_anomalies(
     questions = db.query(models.Question).filter(
         models.Question.section_id == section.section_id
     ).all()
+
+    # Cross-form parents: evaluate against the user's other forms too.
+    # Client payload wins; this only affects applicability, not persistence.
+    try:
+        from app.services.forms import get_cross_form_answers as _xfa
+        _sub = None
+        if submission_id:
+            _sub = db.query(models.Submission).filter(
+                models.Submission.submission_id == int(submission_id)).first()
+        if _sub is not None:
+            _merged = _xfa(db, _sub.user_id, exclude_submission_id=_sub.submission_id)
+            _merged.update(answers or {})
+            answers = _merged
+    except Exception:
+        pass
 
     normalized_answers, applicable_map = normalize_answers(questions, answers)
 
@@ -299,9 +315,16 @@ def check_final_anomalies(
         if q.section_id in sections_by_id
     }
 
+    # Evaluate dependencies with cross-form parents included; report only
+    # on this submission's own answers.
+    from app.services.forms import get_cross_form_answers
+    _client_keys = set((answers or {}).keys())
+    _eval = dict(get_cross_form_answers(db, submission.user_id, exclude_submission_id=sub_id))
+    _eval.update(answers or {})
     normalized_answers, applicable_map = normalize_answers(
-        list(vcode_to_question.values()), answers
+        list(vcode_to_question.values()), _eval
     )
+    normalized_answers = {k: v for k, v in normalized_answers.items() if k in _client_keys}
 
     # Group the current answer set by section for the model.
     all_questions_meta = {}
@@ -322,25 +345,12 @@ def check_final_anomalies(
             "coding_options": q.coding_options,
         })
 
-    # Verbatim transcripts are stored on Response rows; grab the latest per section.
-    transcripts = {}
-    saved = db.query(models.Response).filter(
-        models.Response.submission_id == sub_id
-    ).order_by(
-        models.Response.processed_at.asc(),
-        models.Response.response_id.asc(),
-    ).all()
-
-    for r in saved:
-        if not r.transcript:
-            continue
-        sk = vcode_to_section.get(r.v_code)
-        if sk:
-            transcripts[sk] = r.transcript
-
+    # No transcripts here by design: answers may contain manual corrections
+    # of misheard values, and stale speech must never be judged against them.
+    # (Transcripts are only used by the per-section check on fresh extractions.)
     try:
         warnings = PromptGenerator.check_final_anomalies(
-            normalized_answers, all_questions_meta, transcripts, confidence_reasons
+            normalized_answers, all_questions_meta, confidence_reasons
         )
         # Token usage of this final sanity pass, stored as "input,output" —
         # summed onto any previously recorded usage.
@@ -472,26 +482,16 @@ def start_submission(
         if sk:
             answered_sections.add(sk)
 
-    # Cross-form answers: the user's saved responses in ALL other forms, so a
-    # section whose depends_on_vcode (and question visibility_rules) points to
-    # a parent question living in a DIFFERENT form still shows/hides correctly
-    # in the questionnaire UI. Mirrors the admin submission endpoint.
-    cross_form_answers = {}
-    other_rows = (
-        db.query(models.Response)
-        .join(models.Submission, models.Response.submission_id == models.Submission.submission_id)
-        .filter(
-            models.Submission.user_id == user.user_id,
-            models.Submission.form_id != form.form_id,
-        )
-        .order_by(models.Response.processed_at.asc(), models.Response.response_id.asc())
-        .all()
-    )
-    for r in other_rows:
-        if r.extracted_value is None or r.extracted_value == "":
-            continue
-        key = f"{r.v_code}_{r.group_index}" if r.group_index is not None else r.v_code
-        cross_form_answers[key] = r.extracted_value
+    # Cross-form context (read-only): parents living in another form the
+    # user filled previously. Current submission wins; never persisted
+    # from this payload — the client keeps it separate so submit only
+    # sends current-form answers.
+    from app.services.forms import get_cross_form_answers
+    cross_form_answers = get_cross_form_answers(
+        db, user.user_id, exclude_submission_id=submission.submission_id)
+    for k in list(cross_form_answers):
+        if k in answers:
+            del cross_form_answers[k]
 
     return {
         "submission_id": str(submission.submission_id),
@@ -559,7 +559,16 @@ def complete_submission(
     # Cache questions by v_code so manual-only fields still link to their question
     questions = {q.v_code: q for q in db.query(models.Question).all()}
 
-    answers, _applicable_map = normalize_answers(list(questions.values()), answers)
+    # Dependency context includes parents from other forms; only the
+    # client's own keys are persisted below so cross-form values are
+    # never duplicated into this submission.
+    from app.services.forms import get_cross_form_answers
+    _client_keys = set(answers.keys())
+    _eval_answers = dict(get_cross_form_answers(
+        db, submission.user_id, exclude_submission_id=sub_id))
+    _eval_answers.update(answers)
+    answers, _applicable_map = normalize_answers(list(questions.values()), _eval_answers)
+    answers = {k: v for k, v in answers.items() if k in _client_keys}
 
     saved = 0
     for v_code, value in answers.items():
@@ -741,6 +750,14 @@ def process_voice(
         # The full answer set (old responses + new extraction) is used ONLY as
         # context for dependency resolution — never persisted as-is.
         merged.update(new_values)
+        if submission is not None:
+            try:
+                from app.services.forms import get_cross_form_answers as _xfa2
+                _x = _xfa2(db, submission.user_id, exclude_submission_id=sub_id)
+                _x.update(merged)
+                merged = _x
+            except Exception:
+                pass
         context, _applicable_map = normalize_answers(questions, merged)
 
         # Persist ONLY what the new recording actually produced. The section's
